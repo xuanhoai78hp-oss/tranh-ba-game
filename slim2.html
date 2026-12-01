@@ -1,0 +1,912 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+<title>Slim Vui Vẻ - 36 Ô & Slim38</title>
+<style>
+  * {
+    box-sizing: border-box;
+    margin: 0;
+    padding: 0;
+    user-select: none;
+    -webkit-user-select: none;
+    touch-action: none;
+  }
+  body, html {
+    width: 100%;
+    height: 100%;
+    background-color: #16110f;
+    overflow: hidden;
+    display: flex;
+    justify-content: center;
+    align-items: center;
+    font-family: system-ui, -apple-system, sans-serif;
+  }
+  canvas {
+    display: block;
+    width: 100%;
+    height: 100%;
+  }
+  #badge {
+    position: fixed;
+    top: 12px;
+    left: 12px;
+    background: rgba(0, 0, 0, 0.65);
+    color: #fff5eb;
+    padding: 5px 12px;
+    border-radius: 14px;
+    font-size: 12px;
+    font-weight: 600;
+    pointer-events: none;
+    z-index: 10;
+  }
+  #hint {
+    position: fixed;
+    bottom: 14px;
+    left: 50%;
+    transform: translateX(-50%);
+    background: rgba(0, 0, 0, 0.7);
+    color: #fff;
+    padding: 8px 16px;
+    border-radius: 20px;
+    font-size: 12px;
+    pointer-events: none;
+    transition: opacity 0.8s ease;
+    text-align: center;
+    max-width: 94vw;
+    z-index: 10;
+  }
+</style>
+</head>
+<body>
+
+<canvas id="gameCanvas"></canvas>
+<div id="badge">Lưới 36 Slim (6×6)</div>
+<div id="hint">Chạm hoặc lướt ô để nhún • Nháy đúp mở lớn • Day qua lại để hiện rõ slim38.png</div>
+
+<script>
+const canvas = document.getElementById('gameCanvas');
+const ctx = canvas.getContext('2d');
+const badgeEl = document.getElementById('badge');
+const hintEl = document.getElementById('hint');
+
+const TOTAL_SLIMES = 36;
+const GRID_COLS = 6;
+const GRID_ROWS = 6;
+
+function indexToFilename(idx) {
+  return idx === 0 ? 'slim.png' : `slim${idx}.png`;
+}
+
+const cells = [];
+let loadedCount = 0;
+
+for (let i = 0; i < TOTAL_SLIMES; i++) {
+  const image = new Image();
+  const cell = {
+    index: i,
+    filename: indexToFilename(i),
+    img: image,
+    loaded: false,
+    failed: false,
+    scaleX: 1,
+    scaleY: 1,
+    velX: 0,
+    velY: 0,
+    tilt: 0,
+    velTilt: 0
+  };
+  image.onload = () => {
+    cell.loaded = true;
+    loadedCount++;
+    if (viewMode === 'grid') {
+      badgeEl.textContent = `Lưới 36 Slim (6×6) • Đã tải ${loadedCount}/${TOTAL_SLIMES}`;
+    }
+  };
+  image.onerror = () => {
+    cell.failed = true;
+  };
+  image.src = cell.filename;
+  cells.push(cell);
+}
+
+// --- ẢNH PHỦ LỚP TRÊN KHI MỞ LỚN: slim38.png ---
+const overlayImg = new Image();
+let overlayLoaded = false;
+let overlayFailed = false;
+overlayImg.onload = () => { overlayLoaded = true; };
+overlayImg.onerror = () => { overlayFailed = true; };
+overlayImg.src = 'slim38.png';
+
+// Độ rõ của khu vực 2 bé slim trên slim38.png (0.16 = mờ trong suốt ban đầu -> 1.0 = hiện rõ)
+const BASE_OVERLAY_ALPHA = 0.16;
+let slimRevealAlpha = BASE_OVERLAY_ALPHA;
+let targetRevealAlpha = BASE_OVERLAY_ALPHA;
+
+function roundRectPath(c, x, y, w, h, r) {
+  const radius = Math.min(r, w / 2, h / 2);
+  c.beginPath();
+  c.moveTo(x + radius, y);
+  c.arcTo(x + w, y, x + w, y + h, radius);
+  c.arcTo(x + w, y + h, x, y + h, radius);
+  c.arcTo(x, y + h, x, y, radius);
+  c.arcTo(x, y, x + w, y, radius);
+  c.closePath();
+}
+
+let viewMode = 'grid';
+let focusedIndex = 0;
+let zoomProgress = 0;
+let targetZoom = 0;
+let zoomOriginRect = { x: 0, y: 0, w: 0, h: 0 };
+let slideOffsetX = 0;
+let slideVelocity = 0;
+
+function updateBadge() {
+  if (viewMode === 'grid') {
+    badgeEl.textContent = `Lưới 36 Slim (6×6) • Đã tải ${loadedCount}/${TOTAL_SLIMES}`;
+  } else {
+    const pct = Math.round(slimRevealAlpha * 100);
+    badgeEl.textContent = `${cells[focusedIndex].filename} + slim38.png (${pct}%) • Nháy đúp thu nhỏ`;
+  }
+}
+
+// --- ÂM THANH ---
+let audioCtx = null;
+function initAudio() {
+  try {
+    if (!audioCtx) {
+      const AudioContext = window.AudioContext || window.webkitAudioContext;
+      if (AudioContext) audioCtx = new AudioContext();
+    }
+    if (audioCtx && audioCtx.state === 'suspended') {
+      audioCtx.resume();
+    }
+  } catch (e) {}
+}
+
+function playSquishSound(pitchMultiplier = 1.0, volume = 0.22) {
+  initAudio();
+  if (!audioCtx) return;
+  try {
+    const now = audioCtx.currentTime;
+    const osc = audioCtx.createOscillator();
+    const gain = audioCtx.createGain();
+    osc.type = 'sine';
+    const baseFreq = 220 * pitchMultiplier;
+    osc.frequency.setValueAtTime(baseFreq, now);
+    osc.frequency.exponentialRampToValueAtTime(baseFreq * 1.9, now + 0.08);
+    osc.frequency.exponentialRampToValueAtTime(baseFreq * 0.75, now + 0.24);
+    gain.gain.setValueAtTime(0.01, now);
+    gain.gain.linearRampToValueAtTime(volume, now + 0.025);
+    gain.gain.exponentialRampToValueAtTime(0.001, now + 0.25);
+    osc.connect(gain);
+    gain.connect(audioCtx.destination);
+    osc.start(now);
+    osc.stop(now + 0.27);
+  } catch (e) {}
+}
+
+function playWobbleTick(speed) {
+  initAudio();
+  if (!audioCtx) return;
+  try {
+    const now = audioCtx.currentTime;
+    const osc = audioCtx.createOscillator();
+    const gain = audioCtx.createGain();
+    osc.type = 'triangle';
+    const freq = Math.min(450, 160 + Math.abs(speed) * 4);
+    osc.frequency.setValueAtTime(freq, now);
+    osc.frequency.exponentialRampToValueAtTime(freq * 1.2, now + 0.05);
+    gain.gain.setValueAtTime(0.06, now);
+    gain.gain.exponentialRampToValueAtTime(0.001, now + 0.06);
+    osc.connect(gain);
+    gain.connect(audioCtx.destination);
+    osc.start(now);
+    osc.stop(now + 0.07);
+  } catch (e) {}
+}
+
+function playZoomSound(isZoomIn) {
+  initAudio();
+  if (!audioCtx) return;
+  try {
+    const now = audioCtx.currentTime;
+    const osc = audioCtx.createOscillator();
+    const gain = audioCtx.createGain();
+    osc.type = 'sine';
+    osc.frequency.setValueAtTime(isZoomIn ? 260 : 520, now);
+    osc.frequency.exponentialRampToValueAtTime(isZoomIn ? 540 : 250, now + 0.14);
+    gain.gain.setValueAtTime(0.01, now);
+    gain.gain.linearRampToValueAtTime(0.18, now + 0.03);
+    gain.gain.exponentialRampToValueAtTime(0.001, now + 0.16);
+    osc.connect(gain);
+    gain.connect(audioCtx.destination);
+    osc.start(now);
+    osc.stop(now + 0.17);
+  } catch (e) {}
+}
+
+// --- LƯỚI BIẾN DẠNG MỀM KHI PHÓNG TO (DÙNG CHUNG CHO ẢNH GỐC VÀ slim38.png) ---
+const slimes = [
+  { name: 'left', cx: 0.388, cy: 0.560, rx: 0.125, ry: 0.175, baseY: 0.725, pitch: 1.05 },
+  { name: 'right', cx: 0.618, cy: 0.565, rx: 0.130, ry: 0.170, baseY: 0.725, pitch: 0.92 }
+];
+
+const MESH_COLS = 36;
+const MESH_ROWS = 24;
+let points = [];
+const STIFFNESS = 0.085;
+const DAMPING = 0.84;
+
+function initMesh() {
+  points = [];
+  for (let r = 0; r <= MESH_ROWS; r++) {
+    const row = [];
+    const ny = r / MESH_ROWS;
+    for (let c = 0; c <= MESH_COLS; c++) {
+      const nx = c / MESH_COLS;
+      let weight = 0;
+      let slimeIndex = -1;
+      let heightFactor = 0;
+
+      slimes.forEach((s, idx) => {
+        const dx = (nx - s.cx) / (s.rx * 1.15);
+        const dy = (ny - s.cy) / (s.ry * 1.15);
+        const dist = Math.sqrt(dx * dx + dy * dy);
+        if (dist < 1.0) {
+          const w = Math.pow(Math.cos(dist * Math.PI * 0.5), 1.6);
+          if (w > weight) {
+            weight = w;
+            slimeIndex = idx;
+            const normHeight = Math.max(0, Math.min(1, (s.baseY - ny) / (s.ry * 1.85)));
+            heightFactor = Math.pow(normHeight, 0.85);
+          }
+        }
+      });
+
+      row.push({ nx, ny, ox: 0, oy: 0, vx: 0, vy: 0, weight, slimeIndex, heightFactor });
+    }
+    points.push(row);
+  }
+}
+
+function resetMeshMotion(keepReveal = false) {
+  for (let r = 0; r <= MESH_ROWS; r++) {
+    for (let c = 0; c <= MESH_COLS; c++) {
+      points[r][c].ox = 0;
+      points[r][c].oy = 0;
+      points[r][c].vx = 0;
+      points[r][c].vy = 0;
+    }
+  }
+  floatingTexts = [];
+  if (!keepReveal) {
+    slimRevealAlpha = BASE_OVERLAY_ALPHA;
+    targetRevealAlpha = BASE_OVERLAY_ALPHA;
+  }
+}
+
+initMesh();
+
+let viewW = window.innerWidth;
+let viewH = window.innerHeight;
+
+function resize() {
+  viewW = window.innerWidth || document.documentElement.clientWidth || 390;
+  viewH = window.innerHeight || document.documentElement.clientHeight || 844;
+  const dpr = window.devicePixelRatio || 1;
+  canvas.width = Math.max(1, Math.floor(viewW * dpr));
+  canvas.height = Math.max(1, Math.floor(viewH * dpr));
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+}
+window.addEventListener('resize', resize);
+resize();
+
+function getCellRect(idx) {
+  const col = idx % GRID_COLS;
+  const row = Math.floor(idx / GRID_COLS);
+  const gap = 3;
+  const cellW = (viewW - gap * (GRID_COLS + 1)) / GRID_COLS;
+  const cellH = (viewH - gap * (GRID_ROWS + 1)) / GRID_ROWS;
+  return {
+    x: gap + col * (cellW + gap),
+    y: gap + row * (cellH + gap),
+    w: cellW,
+    h: cellH
+  };
+}
+
+function getFullDrawRect(imageObj) {
+  if (!imageObj || !imageObj.complete || imageObj.naturalWidth === 0) {
+    return { x: 0, y: 0, w: viewW, h: viewH };
+  }
+  const imgRatio = imageObj.naturalWidth / imageObj.naturalHeight;
+  const screenRatio = viewW / viewH;
+  if (screenRatio > imgRatio) {
+    const w = viewW;
+    const h = w / imgRatio;
+    return { x: 0, y: (viewH - h) * 0.5, w, h };
+  } else {
+    const h = viewH;
+    const w = h * imgRatio;
+    return { x: (viewW - w) * 0.5, y: 0, w, h };
+  }
+}
+
+let lastGridHoveredCell = -1;
+let lastGridSoundTime = 0;
+
+function bounceGridCell(idx, dirX = 0) {
+  if (idx < 0 || idx >= TOTAL_SLIMES) return;
+  const cell = cells[idx];
+  cell.velY -= 0.14;
+  cell.velX += 0.14;
+  cell.velTilt += (dirX !== 0 ? Math.sign(dirX) * 0.06 : (Math.random() - 0.5) * 0.08);
+
+  const now = performance.now();
+  if (now - lastGridSoundTime > 55) {
+    const pitch = 0.85 + (idx % 12) * 0.045;
+    playSquishSound(pitch, 0.18);
+    lastGridSoundTime = now;
+  }
+}
+
+function getGridCellAt(x, y) {
+  const col = Math.floor((x / viewW) * GRID_COLS);
+  const row = Math.floor((y / viewH) * GRID_ROWS);
+  if (col < 0 || col >= GRID_COLS || row < 0 || row >= GRID_ROWS) return -1;
+  return row * GRID_COLS + col;
+}
+
+function openSingleView(idx) {
+  focusedIndex = idx;
+  viewMode = 'single';
+  zoomOriginRect = getCellRect(idx);
+  targetZoom = 1;
+  slideOffsetX = 0;
+  slideVelocity = 0;
+  resetMeshMotion(false);
+  updateBadge();
+  playZoomSound(true);
+}
+
+function closeSingleView() {
+  viewMode = 'grid';
+  zoomOriginRect = getCellRect(focusedIndex);
+  targetZoom = 0;
+  updateBadge();
+  playZoomSound(false);
+  bounceGridCell(focusedIndex, 0);
+}
+
+let isPointerDown = false;
+let pointerMode = 'none';
+let activeSlimeIdx = -1;
+let startX = 0;
+let startY = 0;
+let startTime = 0;
+let lastX = 0;
+let lastY = 0;
+let lastSoundTime = 0;
+let hintHidden = false;
+
+let lastTapTime = 0;
+let lastTapX = 0;
+let lastTapY = 0;
+let lastTapCell = -1;
+
+let floatingTexts = [];
+const FUNNY_WORDS = ['Boing~', 'Bộp!', 'Núng nính!', 'Hihi~', 'Hiện dần~', 'Úi~'];
+
+function spawnFunnyText(x, y) {
+  const text = FUNNY_WORDS[Math.floor(Math.random() * FUNNY_WORDS.length)];
+  floatingTexts.push({
+    text,
+    x: x + (Math.random() - 0.5) * 30,
+    y: y - 20,
+    vy: -1.6 - Math.random() * 0.8,
+    alpha: 1.0,
+    scale: 0.8 + Math.random() * 0.3
+  });
+}
+
+function detectSlimeAt(nx, ny) {
+  for (let i = 0; i < slimes.length; i++) {
+    const s = slimes[i];
+    const dx = (nx - s.cx) / s.rx;
+    const dy = (ny - s.cy) / s.ry;
+    if (dx * dx + dy * dy <= 1.15) return i;
+  }
+  return -1;
+}
+
+function squishSlime(slimeIdx, hitNx, hitNy, forceX = 0, forceY = 18) {
+  const s = slimes[slimeIdx];
+  for (let r = 0; r <= MESH_ROWS; r++) {
+    for (let c = 0; c <= MESH_COLS; c++) {
+      const p = points[r][c];
+      if (p.slimeIndex === slimeIdx && p.weight > 0.01) {
+        const distToHit = Math.hypot(p.nx - hitNx, p.ny - hitNy);
+        const localInfluence = Math.exp(-distToHit * 9);
+        const sideSign = p.nx < s.cx ? -1 : 1;
+        const bulgeX = sideSign * Math.abs(forceY) * 0.55 * (1 - p.heightFactor * 0.4);
+        p.vx += (forceX * 0.6 + bulgeX * localInfluence) * p.weight;
+        p.vy += (forceY * p.heightFactor * (0.4 + localInfluence)) * p.weight;
+      }
+    }
+  }
+}
+
+function shakeTable(deltaX, deltaY) {
+  for (let r = 0; r <= MESH_ROWS; r++) {
+    for (let c = 0; c <= MESH_COLS; c++) {
+      const p = points[r][c];
+      if (p.weight > 0.01) {
+        const swayFactor = p.weight * (0.25 + p.heightFactor * 1.15);
+        p.vx += deltaX * 0.42 * swayFactor;
+        p.vy += (Math.abs(deltaX) * 0.12 + deltaY * 0.25) * swayFactor;
+      }
+    }
+  }
+}
+
+// Tăng dần độ hiện rõ của 2 bé slim trên slim38.png khi day qua lại
+function advanceSlimReveal(deltaX, deltaY) {
+  const moveDist = Math.hypot(deltaX, deltaY);
+  if (moveDist > 1.5) {
+    targetRevealAlpha = Math.min(1.0, targetRevealAlpha + moveDist * 0.0045);
+    updateBadge();
+  }
+}
+
+function onPointerDown(x, y) {
+  if (!hintHidden) {
+    hintEl.style.opacity = '0';
+    hintHidden = true;
+  }
+
+  const now = performance.now();
+  const distFromLastTap = Math.hypot(x - lastTapX, y - lastTapY);
+  const isDoubleTap = (now - lastTapTime < 320) && (distFromLastTap < 48);
+
+  if (viewMode === 'grid') {
+    const tappedCell = getGridCellAt(x, y);
+    if (isDoubleTap && tappedCell !== -1 && tappedCell === lastTapCell) {
+      lastTapTime = 0;
+      isPointerDown = false;
+      openSingleView(tappedCell);
+      return;
+    }
+
+    lastTapTime = now;
+    lastTapX = x;
+    lastTapY = y;
+    lastTapCell = tappedCell;
+
+    isPointerDown = true;
+    lastX = x;
+    lastY = y;
+    lastGridHoveredCell = tappedCell;
+    bounceGridCell(tappedCell, 0);
+    return;
+  }
+
+  if (isDoubleTap) {
+    lastTapTime = 0;
+    isPointerDown = false;
+    closeSingleView();
+    return;
+  }
+
+  lastTapTime = now;
+  lastTapX = x;
+  lastTapY = y;
+
+  isPointerDown = true;
+  startX = x;
+  startY = y;
+  startTime = now;
+  lastX = x;
+  lastY = y;
+
+  const fullRect = getFullDrawRect(cells[focusedIndex].img);
+  const nx = (x - fullRect.x) / fullRect.w;
+  const ny = (y - fullRect.y) / fullRect.h;
+  const hitSlime = detectSlimeAt(nx, ny);
+
+  if (hitSlime !== -1) {
+    pointerMode = 'slime';
+    activeSlimeIdx = hitSlime;
+    squishSlime(hitSlime, nx, ny, 0, 22);
+    targetRevealAlpha = Math.min(1.0, targetRevealAlpha + 0.08);
+    updateBadge();
+    playSquishSound(slimes[hitSlime].pitch);
+    spawnFunnyText(x, y);
+  } else {
+    pointerMode = 'table';
+    activeSlimeIdx = -1;
+    shakeTable(0, -14);
+    targetRevealAlpha = Math.min(1.0, targetRevealAlpha + 0.04);
+    updateBadge();
+    playWobbleTick(15);
+  }
+}
+
+function onPointerMove(x, y) {
+  if (!isPointerDown) return;
+
+  const dx = x - lastX;
+  const dy = y - lastY;
+  lastX = x;
+  lastY = y;
+
+  if (viewMode === 'grid') {
+    const hoveredCell = getGridCellAt(x, y);
+    if (hoveredCell !== -1 && hoveredCell !== lastGridHoveredCell) {
+      lastGridHoveredCell = hoveredCell;
+      bounceGridCell(hoveredCell, dx);
+    }
+    return;
+  }
+
+  const fullRect = getFullDrawRect(cells[focusedIndex].img);
+  const nx = (x - fullRect.x) / fullRect.w;
+  const ny = (y - fullRect.y) / fullRect.h;
+
+  if (pointerMode === 'slime' && activeSlimeIdx !== -1) {
+    for (let r = 0; r <= MESH_ROWS; r++) {
+      for (let c = 0; c <= MESH_COLS; c++) {
+        const p = points[r][c];
+        if (p.slimeIndex === activeSlimeIdx && p.weight > 0.01) {
+          const dist = Math.hypot(p.nx - nx, p.ny - ny);
+          const pull = Math.exp(-dist * 8) * p.weight * (0.3 + p.heightFactor * 0.9);
+          p.vx += dx * 0.45 * pull;
+          p.vy += dy * 0.45 * pull;
+        }
+      }
+    }
+    advanceSlimReveal(dx, dy);
+  } else if (pointerMode === 'table') {
+    shakeTable(dx, dy);
+    advanceSlimReveal(dx, dy);
+    const now = performance.now();
+    if (Math.abs(dx) > 4 && now - lastSoundTime > 110) {
+      playWobbleTick(dx);
+      lastSoundTime = now;
+    }
+  }
+}
+
+function onPointerUp(x, y) {
+  if (!isPointerDown) return;
+
+  if (viewMode === 'single') {
+    const totalDx = (typeof x === 'number' ? x : lastX) - startX;
+    const totalDy = (typeof y === 'number' ? y : lastY) - startY;
+    const elapsed = Math.max(1, performance.now() - startTime);
+    const swipeSpeed = Math.abs(totalDx) / elapsed;
+
+    const isHorizontalSwipe =
+      Math.abs(totalDx) > 85 &&
+      Math.abs(totalDx) > Math.abs(totalDy) * 1.65 &&
+      (swipeSpeed > 0.35 || Math.abs(totalDx) > 150);
+
+    if (isHorizontalSwipe) {
+      if (totalDx < 0) {
+        focusedIndex = (focusedIndex + 1) % TOTAL_SLIMES;
+        slideOffsetX = Math.min(viewW * 0.35, 160);
+      } else {
+        focusedIndex = (focusedIndex - 1 + TOTAL_SLIMES) % TOTAL_SLIMES;
+        slideOffsetX = -Math.min(viewW * 0.35, 160);
+      }
+      resetMeshMotion(false);
+      updateBadge();
+      playSquishSound(1.15, 0.15);
+    } else if (pointerMode === 'slime' && activeSlimeIdx !== -1) {
+      const s = slimes[activeSlimeIdx];
+      squishSlime(activeSlimeIdx, s.cx, s.cy, 0, -10);
+    }
+  }
+
+  isPointerDown = false;
+  pointerMode = 'none';
+  activeSlimeIdx = -1;
+  lastGridHoveredCell = -1;
+}
+
+canvas.addEventListener('mousedown', e => onPointerDown(e.clientX, e.clientY));
+window.addEventListener('mousemove', e => onPointerMove(e.clientX, e.clientY));
+window.addEventListener('mouseup', e => onPointerUp(e.clientX, e.clientY));
+
+canvas.addEventListener('touchstart', e => {
+  e.preventDefault();
+  if (e.touches.length > 0) {
+    onPointerDown(e.touches[0].clientX, e.touches[0].clientY);
+  }
+}, { passive: false });
+
+canvas.addEventListener('touchmove', e => {
+  e.preventDefault();
+  if (e.touches.length > 0) {
+    onPointerMove(e.touches[0].clientX, e.touches[0].clientY);
+  }
+}, { passive: false });
+
+window.addEventListener('touchend', e => {
+  const t = e.changedTouches && e.changedTouches[0];
+  onPointerUp(t ? t.clientX : lastX, t ? t.clientY : lastY);
+}, { passive: false });
+
+window.addEventListener('touchcancel', () => onPointerUp(lastX, lastY));
+
+function updatePhysics() {
+  for (let i = 0; i < TOTAL_SLIMES; i++) {
+    const c = cells[i];
+    const ax = -0.14 * (c.scaleX - 1);
+    const ay = -0.14 * (c.scaleY - 1);
+    const at = -0.14 * c.tilt;
+
+    c.velX = (c.velX + ax) * 0.78;
+    c.velY = (c.velY + ay) * 0.78;
+    c.velTilt = (c.velTilt + at) * 0.78;
+
+    c.scaleX += c.velX;
+    c.scaleY += c.velY;
+    c.tilt += c.velTilt;
+  }
+
+  zoomProgress += (targetZoom - zoomProgress) * 0.22;
+  if (Math.abs(targetZoom - zoomProgress) < 0.005) {
+    zoomProgress = targetZoom;
+  }
+
+  if (zoomProgress > 0.01) {
+    for (let r = 0; r <= MESH_ROWS; r++) {
+      for (let c = 0; c <= MESH_COLS; c++) {
+        const p = points[r][c];
+        if (p.weight <= 0.001) continue;
+
+        const ax = -STIFFNESS * p.ox;
+        const ay = -STIFFNESS * p.oy;
+
+        p.vx = (p.vx + ax) * DAMPING;
+        p.vy = (p.vy + ay) * DAMPING;
+
+        p.ox += p.vx;
+        p.oy += p.vy;
+
+        const maxOffset = 55;
+        p.ox = Math.max(-maxOffset, Math.min(maxOffset, p.ox));
+        p.oy = Math.max(-maxOffset, Math.min(maxOffset, p.oy));
+      }
+    }
+
+    // Làm mượt độ hiện rõ của 2 bé slim trên lớp phủ slim38.png
+    slimRevealAlpha += (targetRevealAlpha - slimRevealAlpha) * 0.14;
+
+    const slideAcc = -0.14 * slideOffsetX;
+    slideVelocity = (slideVelocity + slideAcc) * 0.78;
+    slideOffsetX += slideVelocity;
+    if (Math.abs(slideOffsetX) < 0.2 && Math.abs(slideVelocity) < 0.2) {
+      slideOffsetX = 0;
+      slideVelocity = 0;
+    }
+
+    for (let i = floatingTexts.length - 1; i >= 0; i--) {
+      const ft = floatingTexts[i];
+      ft.y += ft.vy;
+      ft.alpha -= 0.022;
+      if (ft.alpha <= 0) floatingTexts.splice(i, 1);
+    }
+  }
+}
+
+function drawImageCover(imageObj, x, y, w, h) {
+  const imgRatio = imageObj.naturalWidth / imageObj.naturalHeight;
+  const boxRatio = w / h;
+  let sx = 0, sy = 0, sw = imageObj.naturalWidth, sh = imageObj.naturalHeight;
+
+  if (imgRatio > boxRatio) {
+    sw = imageObj.naturalHeight * boxRatio;
+    sx = (imageObj.naturalWidth - sw) * 0.5;
+  } else {
+    sh = imageObj.naturalWidth / boxRatio;
+    sy = (imageObj.naturalHeight - sh) * 0.5;
+  }
+  ctx.drawImage(imageObj, sx, sy, sw, sh, x, y, w, h);
+}
+
+// Vẽ 1 tam giác có thể tùy chọn độ mờ riêng cho từng đỉnh (dùng cho lớp phủ slim38.png)
+function drawTexturedTriangle(imageObj, drawRect, p0, p1, p2, perVertexAlpha = null) {
+  const sx0 = p0.nx * imageObj.naturalWidth;
+  const sy0 = p0.ny * imageObj.naturalHeight;
+  const sx1 = p1.nx * imageObj.naturalWidth;
+  const sy1 = p1.ny * imageObj.naturalHeight;
+  const sx2 = p2.nx * imageObj.naturalWidth;
+  const sy2 = p2.ny * imageObj.naturalHeight;
+
+  const dx0 = drawRect.x + slideOffsetX + p0.nx * drawRect.w + p0.ox;
+  const dy0 = drawRect.y + p0.ny * drawRect.h + p0.oy;
+  const dx1 = drawRect.x + slideOffsetX + p1.nx * drawRect.w + p1.ox;
+  const dy1 = drawRect.y + p1.ny * drawRect.h + p1.oy;
+  const dx2 = drawRect.x + slideOffsetX + p2.nx * drawRect.w + p2.ox;
+  const dy2 = drawRect.y + p2.ny * drawRect.h + p2.oy;
+
+  ctx.save();
+  if (perVertexAlpha) {
+    const avgAlpha = (perVertexAlpha[0] + perVertexAlpha[1] + perVertexAlpha[2]) / 3;
+    if (avgAlpha <= 0.005) {
+      ctx.restore();
+      return;
+    }
+    ctx.globalAlpha = Math.max(0, Math.min(1, avgAlpha));
+  }
+
+  ctx.beginPath();
+  ctx.moveTo(dx0, dy0);
+  ctx.lineTo(dx1, dy1);
+  ctx.lineTo(dx2, dy2);
+  ctx.closePath();
+  ctx.clip();
+
+  const denom = (sx0 * (sy1 - sy2) - sy0 * (sx1 - sx2) + (sx1 * sy2 - sx2 * sy1));
+  if (Math.abs(denom) < 0.0001) {
+    ctx.restore();
+    return;
+  }
+
+  const a = (dx0 * (sy1 - sy2) - sy0 * (dx1 - dx2) + (dx1 * sy2 - dx2 * sy1)) / denom;
+  const b = (dy0 * (sy1 - sy2) - sy0 * (dy1 - dy2) + (dy1 * sy2 - dy2 * sy1)) / denom;
+  const c = (sx0 * (dx1 - dx2) - dx0 * (sx1 - sx2) + (sx1 * dx2 - sx2 * dx1)) / denom;
+  const d = (sx0 * (dy1 - dy2) - dy0 * (sx1 - sx2) + (sx1 * dy2 - sx2 * dy1)) / denom;
+  const e = (sx0 * (sy1 * dx2 - sy2 * dx1) - sy0 * (sx1 * dx2 - sx2 * dx1) + dx0 * (sx1 * sy2 - sx2 * sy1)) / denom;
+  const f = (sx0 * (sy1 * dy2 - sy2 * dy1) - sy0 * (sx1 * dy2 - sx2 * dy1) + dy0 * (sx1 * sy2 - sx2 * sy1)) / denom;
+
+  ctx.transform(a, b, c, d, e, f);
+  ctx.drawImage(imageObj, 0, 0);
+  ctx.restore();
+}
+
+function getPointRevealAlpha(p) {
+  // Khu vực 2 bé slim hiện rõ dần lên theo slimRevealAlpha, vùng rìa giữ trong suốt/mờ nhẹ
+  const slimeFocus = Math.min(1, p.weight * 1.35);
+  return BASE_OVERLAY_ALPHA + (slimRevealAlpha - BASE_OVERLAY_ALPHA) * slimeFocus;
+}
+
+function renderGrid() {
+  for (let i = 0; i < TOTAL_SLIMES; i++) {
+    const cell = cells[i];
+    const rect = getCellRect(i);
+    const cx = rect.x + rect.w * 0.5;
+    const anchorY = rect.y + rect.h * 0.85;
+
+    ctx.save();
+    ctx.translate(cx, anchorY);
+    ctx.rotate(cell.tilt);
+    ctx.scale(cell.scaleX, cell.scaleY);
+    ctx.translate(-cx, -anchorY);
+
+    roundRectPath(ctx, rect.x, rect.y, rect.w, rect.h, 6);
+    ctx.clip();
+
+    if (cell.loaded && cell.img.naturalWidth > 0) {
+      drawImageCover(cell.img, rect.x, rect.y, rect.w, rect.h);
+    } else {
+      ctx.fillStyle = cell.failed ? '#241916' : '#2e231e';
+      ctx.fillRect(rect.x, rect.y, rect.w, rect.h);
+      ctx.strokeStyle = 'rgba(255, 235, 215, 0.14)';
+      ctx.lineWidth = 1;
+      ctx.strokeRect(rect.x + 0.5, rect.y + 0.5, rect.w - 1, rect.h - 1);
+      ctx.fillStyle = '#b89f90';
+      ctx.font = '10px sans-serif';
+      ctx.textAlign = 'center';
+      ctx.fillText(cell.filename, cx, rect.y + rect.h * 0.5 + 4);
+    }
+
+    ctx.restore();
+  }
+}
+
+function renderSingle() {
+  const cell = cells[focusedIndex];
+  const targetRect = getFullDrawRect(cell.img);
+
+  const curX = zoomOriginRect.x + (targetRect.x - zoomOriginRect.x) * zoomProgress;
+  const curY = zoomOriginRect.y + (targetRect.y - zoomOriginRect.y) * zoomProgress;
+  const curW = zoomOriginRect.w + (targetRect.w - zoomOriginRect.w) * zoomProgress;
+  const curH = zoomOriginRect.h + (targetRect.h - zoomOriginRect.h) * zoomProgress;
+
+  ctx.fillStyle = `rgba(22, 17, 15, ${zoomProgress * 0.92})`;
+  ctx.fillRect(0, 0, viewW, viewH);
+
+  if (cell.loaded && cell.img.naturalWidth > 0) {
+    if (zoomProgress < 0.98) {
+      drawImageCover(cell.img, curX, curY, curW, curH);
+    } else {
+      // 1. Vẽ lớp nền gốc phía dưới
+      ctx.drawImage(cell.img, targetRect.x + slideOffsetX, targetRect.y, targetRect.w, targetRect.h);
+
+      // 2. Vẽ lớp phủ slim38.png trong suốt ban đầu (toàn khung mờ nhẹ)
+      if (overlayLoaded && overlayImg.naturalWidth > 0) {
+        ctx.save();
+        ctx.globalAlpha = BASE_OVERLAY_ALPHA;
+        ctx.drawImage(overlayImg, targetRect.x + slideOffsetX, targetRect.y, targetRect.w, targetRect.h);
+        ctx.restore();
+      }
+
+      // 3. Vẽ lưới biến dạng cho cả ảnh gốc và vùng 2 bé slim trên slim38.png hiện rõ dần
+      for (let r = 0; r < MESH_ROWS; r++) {
+        for (let c = 0; c < MESH_COLS; c++) {
+          const p00 = points[r][c];
+          const p10 = points[r][c + 1];
+          const p01 = points[r + 1][c];
+          const p11 = points[r + 1][c + 1];
+
+          if (p00.weight > 0 || p10.weight > 0 || p01.weight > 0 || p11.weight > 0) {
+            drawTexturedTriangle(cell.img, targetRect, p00, p10, p11);
+            drawTexturedTriangle(cell.img, targetRect, p00, p11, p01);
+
+            if (overlayLoaded && overlayImg.naturalWidth > 0) {
+              const a00 = getPointRevealAlpha(p00);
+              const a10 = getPointRevealAlpha(p10);
+              const a01 = getPointRevealAlpha(p01);
+              const a11 = getPointRevealAlpha(p11);
+
+              drawTexturedTriangle(overlayImg, targetRect, p00, p10, p11, [a00, a10, a11]);
+              drawTexturedTriangle(overlayImg, targetRect, p00, p11, p01, [a00, a11, a01]);
+            }
+          }
+        }
+      }
+
+      floatingTexts.forEach(ft => {
+        ctx.save();
+        ctx.globalAlpha = Math.max(0, ft.alpha);
+        ctx.font = `bold ${Math.round(18 * ft.scale)}px system-ui, sans-serif`;
+        ctx.textAlign = 'center';
+        ctx.lineWidth = 4;
+        ctx.strokeStyle = 'rgba(80, 45, 30, 0.85)';
+        ctx.strokeText(ft.text, ft.x, ft.y);
+        ctx.fillStyle = '#fff5eb';
+        ctx.fillText(ft.text, ft.x, ft.y);
+        ctx.restore();
+      });
+    }
+  } else {
+    ctx.fillStyle = '#fff5eb';
+    ctx.font = '15px sans-serif';
+    ctx.textAlign = 'center';
+    ctx.fillText(
+      cell.failed ? `Không tìm thấy file ${cell.filename}` : `Đang tải ${cell.filename}...`,
+      viewW * 0.5,
+      viewH * 0.5
+    );
+  }
+}
+
+function render() {
+  ctx.clearRect(0, 0, viewW, viewH);
+  if (zoomProgress < 0.99) renderGrid();
+  if (zoomProgress > 0.01) renderSingle();
+}
+
+function loop() {
+  try {
+    updatePhysics();
+    render();
+  } catch (err) {
+    ctx.fillStyle = '#2b1815';
+    ctx.fillRect(0, 0, viewW, viewH);
+    ctx.fillStyle = '#ffd6c2';
+    ctx.font = '13px monospace';
+    ctx.fillText('Lỗi: ' + err.message, 16, 40);
+  }
+  requestAnimationFrame(loop);
+}
+
+loop();
+</script>
+</body>
+</html>
